@@ -1,7 +1,8 @@
 import os
 import secrets
 from datetime import datetime, timezone, timedelta
-from typing import Optional
+from typing import Literal, Optional
+from urllib.parse import unquote, urlparse
 
 from fastapi import Depends, FastAPI, Header, HTTPException, status, UploadFile, File, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
@@ -123,6 +124,32 @@ class BookingUpdate(BaseModel):
     guest_names: Optional[list[str]] = None
     team_name: Optional[str] = None
 
+class AdminBookingCreate(BaseModel):
+    """A registration typed in by an admin (walk-in, bank transfer, sponsor slot)."""
+    full_name: str = Field(..., min_length=2, max_length=120)
+    email: EmailStr
+    phone: str = Field(..., min_length=7, max_length=20)
+    emergency_contact: str = Field(..., min_length=2, max_length=120)
+    package: str
+    shirt_size: str
+    guests: int = Field(1, ge=1, le=14)
+    guest_names: list[str]
+    team_name: Optional[str] = None
+    status: Literal["verifying", "confirmed"] = "verifying"
+    send_ticket: bool = False
+
+    @model_validator(mode="after")
+    def _validate_booking(self):
+        if self.package not in PACKAGES:
+            raise ValueError(f"Unknown package: {self.package}")
+        max_guests = PACKAGES[self.package]["max_guests"]
+        if self.guests > max_guests:
+            raise ValueError(f"{self.package} allows at most {max_guests} runner(s).")
+        self.guest_names = [n.strip() for n in self.guest_names if n.strip()]
+        if len(self.guest_names) != self.guests:
+            raise ValueError("Please provide a name for each runner.")
+        return self
+
 class CheckinBody(BaseModel):
     kits_claimed: int = Field(..., ge=1, le=50)
 
@@ -148,7 +175,9 @@ app.add_middleware(
 
 # --- AUTH DEPENDENCIES ---
 def require_admin(x_admin_key: str = Header(default="")):
-    if not secrets.compare_digest(x_admin_key, os.environ.get("ADMIN_API_KEY", "")):
+    expected = os.environ.get("ADMIN_API_KEY", "")
+    # An unset ADMIN_API_KEY must lock everyone out, not match an empty header.
+    if not expected or not secrets.compare_digest(x_admin_key, expected):
         raise HTTPException(status_code=401, detail="Invalid admin key.")
 
 _reception_bearer = HTTPBearer(auto_error=False)
@@ -187,6 +216,20 @@ def _committed_runner_count() -> int:
         elif st == "pending" and r.get("created_at") >= cutoff:
             taken += g
     return taken
+
+def _new_bib_code() -> str:
+    return "STR-" + secrets.token_hex(3).upper()
+
+def _queue_ticket(background_tasks: BackgroundTasks, b: dict):
+    background_tasks.add_task(
+        send_approval_email,
+        to_email=b["email"],
+        guest_name=b["full_name"],
+        bib_code=b["bib_code"],
+        package_name=b["package"],
+        shirt_size=b["shirt_size"],
+        guests=b["guests"],
+    )
 
 # --- PUBLIC ENDPOINTS ---
 @app.get("/api/availability")
@@ -263,6 +306,48 @@ async def submit_payment(booking_id: str, receipt: UploadFile = File(...)):
 def list_bookings():
     return db().table("stride_bookings").select("*").order("created_at", desc=True).limit(1000).execute().data
 
+@app.post("/api/admin/bookings", response_model=Booking, dependencies=[Depends(require_admin)])
+def admin_create_booking(payload: AdminBookingCreate, background_tasks: BackgroundTasks):
+    left = max(0, EVENT_CAPACITY - _committed_runner_count())
+    if payload.guests > left:
+        raise HTTPException(status_code=409, detail=f"Only {left} bib(s) left.")
+
+    row = payload.model_dump(exclude={"send_ticket"})
+    row["total_amount"] = PACKAGES[payload.package]["price"] * payload.guests
+    if payload.status == "confirmed":
+        row["bib_code"] = _new_bib_code()
+        row["confirmed_at"] = datetime.now(timezone.utc).isoformat()
+
+    res = db().table("stride_bookings").insert(row).execute()
+    if not res.data:
+        raise HTTPException(status_code=502, detail="Failed to create booking.")
+    booking = res.data[0]
+    if payload.status == "confirmed" and payload.send_ticket:
+        _queue_ticket(background_tasks, booking)
+    return Booking(**booking)
+
+@app.delete("/api/bookings/{booking_id}", dependencies=[Depends(require_admin)])
+def delete_booking(booking_id: str):
+    """Permanently removes a booking and its receipt. Only cancelled bookings qualify."""
+    b = _get_booking(booking_id)
+    # The status filter repeats the check in case the row changed since it was read.
+    res = None
+    if b["status"] == "cancelled":
+        res = (db().table("stride_bookings").delete()
+               .eq("id", booking_id).eq("status", "cancelled").execute())
+    if not res or not res.data:
+        raise HTTPException(status_code=400, detail="Cancel this booking before deleting it.")
+
+    receipt_removed = True
+    if b.get("receipt_url"):
+        file_name = unquote(urlparse(b["receipt_url"]).path.rsplit("/", 1)[-1])
+        try:
+            receipt_removed = bool(db().storage.from_("stride_receipts").remove([file_name]))
+        except Exception as e:
+            print(f"Could not remove receipt {file_name}: {e}")
+            receipt_removed = False
+    return {"deleted": booking_id, "receipt_removed": receipt_removed}
+
 @app.patch("/api/bookings/{booking_id}", response_model=Booking, dependencies=[Depends(require_admin)])
 def update_booking(booking_id: str, payload: BookingUpdate):
     existing = _get_booking(booking_id)
@@ -310,21 +395,13 @@ def approve_booking(booking_id: str, background_tasks: BackgroundTasks):
 
     res = db().table("stride_bookings").update({
         "status": "confirmed",
-        "bib_code": "STR-" + secrets.token_hex(3).upper(),
+        "bib_code": _new_bib_code(),
         "confirmed_at": datetime.now(timezone.utc).isoformat(),
     }).eq("id", booking_id).execute()
 
     if res.data:
         booking_data = res.data[0]
-        background_tasks.add_task(
-            send_approval_email,
-            to_email=booking_data["email"],
-            guest_name=booking_data["full_name"],
-            bib_code=booking_data["bib_code"],
-            package_name=booking_data["package"],
-            shirt_size=booking_data["shirt_size"],
-            guests=booking_data["guests"]
-        )
+        _queue_ticket(background_tasks, booking_data)
         return Booking(**booking_data)
     raise HTTPException(status_code=502, detail="Failed to issue bib.")
 

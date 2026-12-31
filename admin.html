@@ -66,6 +66,7 @@
         <p class="text-stride-volt text-xs font-mono tracking-[0.2em] uppercase mt-2">Project Stride 2026 — Lima Estate</p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
+        <button id="add-entry" title="Add a registration by hand" class="font-mono text-[10px] sm:text-[11px] tracking-widest uppercase border border-stride-volt bg-stride-volt text-stride-ink font-bold hover:bg-white rounded-full px-4 py-2 transition-colors">+ Add Entry</button>
         <button id="remind-pending" title="Send payment reminders to checked pending bookings" class="font-mono text-[10px] sm:text-[11px] tracking-widest uppercase border border-stride-volt/40 text-stride-volt hover:bg-stride-volt/10 rounded-full px-4 py-2 transition-colors">Remind Pending</button>
         <button id="resend-tickets" title="Resend the confirmation ticket (QR + bib) to ticked confirmed bookings, or all confirmed if none are ticked" class="font-mono text-[10px] sm:text-[11px] tracking-widest uppercase border border-emerald-400/40 text-emerald-400 hover:bg-emerald-400/10 rounded-full px-4 py-2 transition-colors">Resend Tickets</button>
         <button id="notify-reschedule" title="Email the Jan 23, 2027 reschedule notice to confirmed guests" class="font-mono text-[10px] sm:text-[11px] tracking-widest uppercase border border-stride-ignite/60 text-stride-ignite hover:bg-stride-ignite/10 rounded-full px-4 py-2 transition-colors">Notify Reschedule</button>
@@ -155,7 +156,7 @@
     <div class="w-full max-w-lg max-h-[90vh] overflow-y-auto bg-stride-cobaltDeep border border-white/10 rounded-3xl p-6 md:p-8 shadow-2xl">
       <div class="flex items-center justify-between mb-6">
         <div>
-          <h2 class="font-display text-3xl tracking-wide text-stride-chalk leading-none">EDIT ENTRY</h2>
+          <h2 id="edit-title" class="font-display text-3xl tracking-wide text-stride-chalk leading-none">EDIT ENTRY</h2>
           <p id="edit-subtitle" class="font-mono text-[10px] tracking-widest text-stride-volt uppercase mt-2">&nbsp;</p>
         </div>
         <button id="edit-close" class="text-stride-mute hover:text-white text-3xl leading-none">&times;</button>
@@ -215,6 +216,20 @@
         <div>
           <label class="block font-mono text-[10px] tracking-widest text-stride-mute uppercase mb-1.5">Runner Names on Bibs</label>
           <div id="edit-guest-names" class="space-y-2"></div>
+        </div>
+
+        <!-- Only shown when adding an entry -->
+        <div id="create-only" class="hidden space-y-3">
+          <div>
+            <label for="edit-status" class="block font-mono text-[10px] tracking-widest text-stride-mute uppercase mb-1.5">Payment</label>
+            <select id="edit-status" class="w-full bg-stride-ink border border-white/10 rounded-xl focus:border-stride-volt text-stride-chalk text-sm px-4 py-2.5 outline-none transition-colors">
+              <option value="verifying">Needs approval</option>
+              <option value="confirmed">Paid — confirm and issue bib now</option>
+            </select>
+          </div>
+          <label id="edit-send-wrap" class="hidden flex items-center gap-2 text-sm text-stride-chalk cursor-pointer">
+            <input id="edit-send" type="checkbox" class="accent-stride-volt w-4 h-4"> Email the ticket to this runner
+          </label>
         </div>
 
         <div class="flex items-center justify-between pt-4 border-t border-white/10">
@@ -484,6 +499,9 @@
         if (canCancel) {
            actionButtons += `<button data-cancel="${escapeHtml(r.id)}" class="font-mono text-[10px] tracking-widest uppercase text-stride-ignite hover:text-white border border-stride-ignite/30 hover:border-stride-ignite rounded-full px-3 py-1 transition-colors">Cancel</button>`;
         }
+        if (r.status === 'cancelled') {
+           actionButtons += `<button data-delete="${escapeHtml(r.id)}" class="font-mono text-[10px] tracking-widest uppercase text-stride-ignite hover:text-white border border-stride-ignite/30 hover:border-stride-ignite rounded-full px-3 py-1 transition-colors">Delete</button>`;
+        }
         if (!actionButtons) actionButtons = `<span class="text-stride-mute text-xs">—</span>`;
 
         // Mobile Card
@@ -536,6 +554,7 @@
       // Bind actions
       [tbody, cardsWrap].forEach((container) => {
         container.querySelectorAll('[data-cancel]').forEach((btn) => btn.addEventListener('click', () => cancelBooking(btn.getAttribute('data-cancel'))));
+        container.querySelectorAll('[data-delete]').forEach((btn) => btn.addEventListener('click', () => deleteBooking(btn.getAttribute('data-delete'), btn)));
         container.querySelectorAll('[data-approve]').forEach((btn) => btn.addEventListener('click', () => approveBooking(btn.getAttribute('data-approve'))));
         container.querySelectorAll('[data-edit]').forEach((btn) => btn.addEventListener('click', () => openEditModal(btn.getAttribute('data-edit'))));
         container.querySelectorAll('[data-resend]').forEach((btn) => btn.addEventListener('click', () => {
@@ -673,6 +692,22 @@
       } catch (e) { alert('Network error.'); }
     }
 
+    async function deleteBooking(id, btn) {
+      const r = allRows.find((row) => row.id === id);
+      if (!r) return;
+      if (!confirm(`Permanently delete ${r.full_name} (${r.email})?\n\nThis also deletes their receipt and cannot be undone.`)) return;
+      btn.disabled = true;
+      try {
+        const res = await fetch(`${API_BASE}/api/bookings/${id}`, { method: 'DELETE', headers: { 'X-Admin-Key': adminKey } });
+        if (res.status === 401) { showGate(); return; }
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) { alert(errorText(data, 'Failed to delete.')); return; }
+        if (!data.receipt_removed) alert('Entry deleted, but its receipt file could not be removed. Delete it in Supabase Storage (stride_receipts).');
+        load();
+      } catch (e) { alert('Network error. Refresh to check whether the entry was deleted.'); }
+      finally { btn.disabled = false; }
+    }
+
     // --- Exports ---
     function exportExcel() {
       if (!window.XLSX) return alert('Excel lib loading...');
@@ -715,8 +750,56 @@
     $('export-xlsx').addEventListener('click', exportExcel);
     $('export-pdf').addEventListener('click', exportPDF);
 
-    // --- Edit Modal ---
-    let editingId = null;
+    // --- Add / Edit Modal ---
+    let editingId = null; // null while adding a new entry
+
+    function errorText(data, fallback) {
+      if (typeof data.detail === 'string') return data.detail;
+      if (Array.isArray(data.detail)) {
+        return data.detail.map((d) => {
+          const field = (d.loc || []).slice(1).join(' ').replace(/_/g, ' ');
+          return (field ? field + ': ' : '') + d.msg.replace(/^Value error, /, '');
+        }).join('; ');
+      }
+      return fallback;
+    }
+
+    function setModalMode(adding) {
+      $('edit-title').textContent = adding ? 'ADD ENTRY' : 'EDIT ENTRY';
+      $('edit-save').textContent = adding ? 'Add Entry' : 'Save Updates';
+      $('create-only').classList.toggle('hidden', !adding);
+      $('edit-error').classList.add('hidden');
+    }
+
+    function updateSendOption() {
+      const paid = $('edit-status').value === 'confirmed';
+      $('edit-send-wrap').classList.toggle('hidden', !paid);
+      $('edit-send').checked = paid;
+    }
+
+    function openAddModal() {
+      editingId = null;
+      setModalMode(true);
+      $('edit-subtitle').textContent = 'New registration';
+      ['full_name', 'email', 'phone', 'emergency', 'team'].forEach((f) => { $('edit-' + f).value = ''; });
+      $('edit-package').value = '3KM Individual';
+      $('edit-shirt').value = 'M';
+      $('edit-guests').value = 1;
+      $('edit-status').value = 'verifying';
+      updateSendOption();
+      renderGuestNameInputs(1, []);
+      updateEditTotal();
+      $('edit-modal').classList.remove('hidden');
+      $('edit-full_name').focus();
+    }
+
+    $('add-entry').addEventListener('click', openAddModal);
+    $('edit-status').addEventListener('change', updateSendOption);
+    // When adding, the lead runner is normally runner 1, so fill that in for them.
+    $('edit-full_name').addEventListener('change', () => {
+      const first = $('edit-guest-names').querySelector('input');
+      if (!editingId && first && !first.value.trim()) first.value = $('edit-full_name').value.trim();
+    });
 
     function renderGuestNameInputs(count, existingNames) {
       const wrap = $('edit-guest-names');
@@ -739,7 +822,7 @@
       if (!r) return;
       editingId = id;
 
-      $('edit-error').classList.add('hidden');
+      setModalMode(false);
       $('edit-subtitle').textContent = `Bib: ${r.bib_code || 'Pending'} · Status: ${r.status}`;
       
       $('edit-full_name').value = r.full_name || '';
@@ -767,7 +850,7 @@
     });
 
     $('edit-save').addEventListener('click', async () => {
-      if (!editingId) return;
+      const adding = !editingId;
       const guests = Number($('edit-guests').value) || 1;
       const names = Array.from($('edit-guest-names').querySelectorAll('input')).map(i => i.value.trim()).filter(Boolean);
       
@@ -786,19 +869,25 @@
           guests: guests,
           guest_names: names
         };
+        if (adding) {
+          body.status = $('edit-status').value;
+          body.send_ticket = $('edit-send').checked;
+        }
 
-        const res = await fetch(`${API_BASE}/api/bookings/${editingId}`, {
-          method: 'PATCH',
+        const res = await fetch(adding ? `${API_BASE}/api/admin/bookings` : `${API_BASE}/api/bookings/${editingId}`, {
+          method: adding ? 'POST' : 'PATCH',
           headers: { 'Content-Type': 'application/json', 'X-Admin-Key': adminKey },
           body: JSON.stringify(body),
         });
         if (res.status === 401) { closeEditModal(); showGate(); return; }
-        if (!res.ok) throw new Error('Save failed');
+        if (!res.ok) throw new Error(errorText(await res.json().catch(() => ({})), 'Error saving.'));
         closeEditModal(); load();
       } catch (e) {
-        $('edit-error').textContent = 'Error saving.'; $('edit-error').classList.remove('hidden');
+        // fetch() rejects with a TypeError when no usable response arrived
+        $('edit-error').textContent = e instanceof TypeError ? 'No response from the server. Refresh the list before trying again, in case it was saved.' : e.message;
+        $('edit-error').classList.remove('hidden');
       } finally {
-        btn.textContent = 'Save Updates'; btn.disabled = false;
+        btn.textContent = adding ? 'Add Entry' : 'Save Updates'; btn.disabled = false;
       }
     });
 
